@@ -3305,6 +3305,7 @@
   "sessions.prTab.loadError": "載入 Pull Request 失敗",
   "sessions.prTab.notFoundHint": "404 也可能代表 Lody GitHub App 無法存取此儲存庫。",
   "sessions.prTab.reviewAppAccess": "檢查應用程式存取權限",
+  "sessions.prTab.publicRepositoryUnavailable": "未啟用 GitHub 整合時無法載入此 Pull Request。私有或無法存取的儲存庫需要連線 GitHub 工作區。",
   "sessions.prTab.repositoryIdentityUnresolved": "無法驗證此工作階段的儲存庫身分，GitHub 操作已暫停。請工作區管理員檢查「設定 > 專案 > GitHub 連線」、目前啟用的 GitHub App 安裝、儲存庫存取權限以及原始 PR 關聯。背景關聯在失敗 6 次後會停止重試；修復存取權限後，請重新啟動此機器的 Lody 背景 Agent 並重試。重新登入無法修復遺失的儲存庫連結。",
   "sessions.prTab.mergeAction": "合併 Pull Request",
   "sessions.prTab.mergeBlocked": "合併已受阻 — 缺少必要審查、檢查未通過或分支落後。",

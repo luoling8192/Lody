@@ -403,12 +403,16 @@ the payload no longer describes.
 ## Public PR reads
 
 `use-github-pr-identity.ts` keeps hosted repository identity separate from public
-read access. When a session association is unresolved — or when viewing an
-unassociated PR whose workspace has no hosted token (`repo_not_linked`,
-`installation_not_found`, or `repo_not_authorized`) — an anonymous GitHub metadata
-request may establish a public repository ID for details, reviews and diffs. It
-never grants write access or mints a token. An existing numeric ID must still match;
-redirects, private repositories and failed probes retain the recoverable error.
+read access. When a session association is unresolved, when a hosted read receives an
+unlinked/unauthorized error (`repo_not_linked`, `installation_not_found`,
+`repo_not_authorized`) for either a session-associated or unassociated PR, or when
+hosted GitHub integration is unavailable, an anonymous GitHub metadata probe may
+establish a public repository ID for details, reviews and diffs. Probes are
+deduplicated in flight and short-cached across mounted PR hooks to conserve
+unauthenticated quota, while rate-limit responses surface a rate-limit error rather
+than a missing-App-permission error. It never grants write access or mints a token. An
+existing numeric ID must still match; redirects, private repositories and failed
+probes retain the recoverable error.
 Public details do not hydrate or write authenticated caches; review caches and
 in-flight detail reads use a separate public key. Public CI polling runs every
 five minutes without the fast mergeability loop; manual refresh remains available.

@@ -377,6 +377,65 @@ export class GitHubAuthError extends Error {
  * resource (e.g. missing `checks:read`). Callers should surface a CTA to
  * update the app installation permissions.
  */
+export class GitHubRateLimitError extends Error {
+  readonly code = 'github_rate_limit';
+  readonly status: number;
+  readonly resetAt: number | null;
+
+  constructor(options: { status: number; resetAt?: number | null; message?: string }) {
+    super(
+      options.message ??
+        'GitHub API rate limit exceeded. Wait for the quota to reset or connect the GitHub App for a higher limit.'
+    );
+    this.name = 'GitHubRateLimitError';
+    this.status = options.status;
+    this.resetAt = options.resetAt ?? null;
+  }
+}
+
+export function isGitHubRateLimitResponse(
+  res: Pick<Response, 'status'> & { headers?: Pick<Headers, 'get' | 'has'> },
+  bodyText = ''
+): boolean {
+  if (res.status === 429) return true;
+  if (res.status !== 403) return false;
+  if (res.headers?.get?.('x-ratelimit-remaining') === '0') return true;
+  if (res.headers?.has?.('retry-after')) return true;
+  return /rate limit/i.test(bodyText);
+}
+
+export function createGitHubRateLimitError(
+  res: Pick<Response, 'status'> & { headers?: Pick<Headers, 'get'> },
+  bodyText = ''
+): GitHubRateLimitError {
+  const resetHeader = res.headers?.get?.('x-ratelimit-reset');
+  const retryAfterHeader = res.headers?.get?.('retry-after');
+  let resetAt: number | null = null;
+  if (resetHeader) {
+    const seconds = Number(resetHeader);
+    if (Number.isFinite(seconds) && seconds > 0) resetAt = seconds * 1000;
+  } else if (retryAfterHeader) {
+    const seconds = Number(retryAfterHeader);
+    if (Number.isFinite(seconds) && seconds > 0) resetAt = Date.now() + seconds * 1000;
+  }
+  const suffix = bodyText.trim() ? ` (${res.status})` : '';
+  return new GitHubRateLimitError({
+    status: res.status,
+    resetAt,
+    message: `GitHub API rate limit exceeded${suffix}. Wait for the quota to reset or connect the GitHub App for a higher limit.`,
+  });
+}
+
+function throwGitHubResponseError(res: Response, text: string): never {
+  if (res.status === 401) {
+    throw new GitHubAuthError();
+  }
+  if (isGitHubRateLimitResponse(res, text)) {
+    throw createGitHubRateLimitError(res, text);
+  }
+  throw new Error(`GitHub API error: ${res.status} ${text}`);
+}
+
 export class GitHubPermissionError extends Error {
   readonly code = 'github_permission_error';
   readonly resource: string;
@@ -530,10 +589,7 @@ async function requestGithubJson<T>(
   });
   const text = await res.text();
   if (!res.ok) {
-    if (res.status === 401) {
-      throw new GitHubAuthError();
-    }
-    throw new Error(`GitHub API error: ${res.status} ${text}`);
+    throwGitHubResponseError(res, text);
   }
   const json = JSON.parse(text) as unknown;
   return schema.parse(json);
@@ -1477,10 +1533,7 @@ async function fetchBranchesPage(token: string, pageUrl: string): Promise<GitHub
   const res = await fetch(pageUrl, { headers: authHeaders(token) });
   const text = await res.text();
   if (!res.ok) {
-    if (res.status === 401) {
-      throw new GitHubAuthError();
-    }
-    throw new Error(`GitHub API error: ${res.status} ${text}`);
+    throwGitHubResponseError(res, text);
   }
   const page = GithubBranchListSchema.parse(JSON.parse(text) as unknown);
   const branches: string[] = [];
@@ -1883,10 +1936,7 @@ export async function githubFetchPRReviewComments(
     const res = await fetch(nextUrl, { headers: authHeaders(token), cache: options?.cache });
     const text = await res.text();
     if (!res.ok) {
-      if (res.status === 401) {
-        throw new GitHubAuthError();
-      }
-      throw new Error(`GitHub API error: ${res.status} ${text}`);
+      throwGitHubResponseError(res, text);
     }
     const page = GithubReviewCommentsResponseSchema.parse(JSON.parse(text) as unknown);
     all.push(...page);
@@ -1975,10 +2025,7 @@ export async function githubFetchPullRequestReviews(
     const res = await fetch(nextUrl, { headers: authHeaders(token), cache: options?.cache });
     const text = await res.text();
     if (!res.ok) {
-      if (res.status === 401) {
-        throw new GitHubAuthError();
-      }
-      throw new Error(`GitHub API error: ${res.status} ${text}`);
+      throwGitHubResponseError(res, text);
     }
     const page = GithubReviewsResponseSchema.parse(JSON.parse(text) as unknown);
     all.push(...page);
@@ -2228,8 +2275,7 @@ export async function githubFetchPullRequestCommits(
     const response = await fetch(nextUrl, { headers: authHeaders(token), cache: options?.cache });
     const text = await response.text();
     if (!response.ok) {
-      if (response.status === 401) throw new GitHubAuthError();
-      throw new Error(`GitHub API error: ${response.status} ${text}`);
+      throwGitHubResponseError(response, text);
     }
     const page = GithubPullRequestCommitsSchema.parse(JSON.parse(text) as unknown);
     commits.push(
@@ -2267,8 +2313,7 @@ export async function githubCompareCommits(
     });
     const text = await response.text();
     if (!response.ok) {
-      if (response.status === 401) throw new GitHubAuthError();
-      throw new Error(`GitHub API error: ${response.status} ${text}`);
+      throwGitHubResponseError(response, text);
     }
     const result = GithubCompareResponseSchema.parse(JSON.parse(text) as unknown);
     mergeBaseSha ??= result.merge_base_commit?.sha ?? null;
@@ -2314,10 +2359,7 @@ export async function githubFetchPRIssueComments(
     const res = await fetch(nextUrl, { headers: authHeaders(token), cache: options?.cache });
     const text = await res.text();
     if (!res.ok) {
-      if (res.status === 401) {
-        throw new GitHubAuthError();
-      }
-      throw new Error(`GitHub API error: ${res.status} ${text}`);
+      throwGitHubResponseError(res, text);
     }
     const page = GithubIssueCommentsResponseSchema.parse(JSON.parse(text) as unknown);
     all.push(...page);
@@ -2617,7 +2659,10 @@ export async function githubFetchCheckRuns(
     if (res.status === 401) {
       throw new GitHubAuthError();
     }
-    if (res.status === 403 || res.status === 503) {
+    if (isGitHubRateLimitResponse(res, text)) {
+      throw createGitHubRateLimitError(res, text);
+    }
+    if (token && (res.status === 403 || res.status === 503)) {
       throw new GitHubPermissionError({
         resource: 'check-runs',
         status: res.status,

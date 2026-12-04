@@ -80,12 +80,14 @@ const githubTokenMockModule = vi.hoisted(() => ({
     async (_workspaceId: string, _repoFullName: string, run: (token: string) => Promise<unknown>) =>
       run('github-token')
   ),
-  withGitHubOperationTokenRetry: async (
-    _workspaceId: string,
-    _repoFullName: string,
-    _mode: 'read' | 'write',
-    run: (token: string) => Promise<unknown>
-  ) => run('github-token'),
+  withGitHubOperationTokenRetry: vi.fn(
+    async (
+      _workspaceId: string,
+      _repoFullName: string,
+      _mode: 'read' | 'write',
+      run: (token: string) => Promise<unknown>
+    ) => run('github-token')
+  ),
   isGitHubOperationTokenConnectionLostError: (error: unknown) =>
     error instanceof Error && error.message === 'Connection lost while action was in flight',
   isGitHubUnauthorizedTokenError: (error: unknown) =>
@@ -326,6 +328,14 @@ describe('useGitHubPrDetails target isolation', () => {
       async (
         _workspaceId: string,
         _repoFullName: string,
+        run: (token: string) => Promise<unknown>
+      ) => run('github-token')
+    );
+    githubTokenMockModule.withGitHubOperationTokenRetry.mockImplementation(
+      async (
+        _workspaceId: string,
+        _repoFullName: string,
+        _mode: 'read' | 'write',
         run: (token: string) => Promise<unknown>
       ) => run('github-token')
     );
@@ -1259,5 +1269,327 @@ describe('useGitHubPrDetails target isolation', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('falls back to anonymous read-only mode for a session-associated public PR when the repo is not linked', async () => {
+    identityMocks.versions = { repositoryId: 555, repoFullName: 'upstream/public-repo' };
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    const unlinkedError = Object.assign(new Error('Repository is not linked to this workspace'), {
+      code: 'repo_not_linked',
+    });
+    githubTokenMockModule.withGitHubTokenRetry.mockRejectedValue(unlinkedError);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, options: RequestInit) => {
+        expect(options.credentials).toBe('omit');
+        return new Response(
+          JSON.stringify({ id: 555, private: false, full_name: 'upstream/public-repo' })
+        );
+      })
+    );
+
+    await renderHook({
+      workspaceId: 'workspace-1',
+      sessionId: 'session-associated',
+      repoFullName: 'upstream/public-repo',
+      prNumber: 42,
+    });
+    await waitForResult((result) => result.state === 'ready');
+
+    expect(currentResult?.data?.pullRequest.number).toBe(42);
+    expect(currentResult?.canWrite).toBe(false);
+    expect(currentResult?.error).toBeNull();
+    expect(githubMocks.githubFetchPullRequestDetails.mock.calls.at(-1)?.[0]).toBe('');
+    expect(identityMocks.repair).not.toHaveBeenCalled();
+    await act(async () => {
+      await expect(currentResult!.postComment('blocked')).rejects.toThrow('repository identity');
+      await expect(currentResult!.mergePullRequest('merge')).rejects.toThrow('repository identity');
+    });
+  });
+
+  it('retains the hosted access error for a session-associated private or mismatched PR without running legacy repair', async () => {
+    identityMocks.versions = { repositoryId: 555, repoFullName: 'upstream/private-repo' };
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    const unlinkedError = Object.assign(new Error('GitHub App installation not found'), {
+      code: 'installation_not_found',
+    });
+    githubTokenMockModule.withGitHubTokenRetry.mockRejectedValue(unlinkedError);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(null, { status: 404 }))
+    );
+
+    await renderHook({
+      workspaceId: 'workspace-1',
+      sessionId: 'session-private',
+      repoFullName: 'upstream/private-repo',
+      prNumber: 43,
+    });
+    await waitForResult((result) => result.state === 'error');
+
+    expect(currentResult?.error?.message).toBe('GitHub App installation not found');
+    expect(currentResult?.canWrite).toBe(false);
+    expect(identityMocks.repair).not.toHaveBeenCalled();
+
+    // A public repo with a different numeric ID must also fail closed and keep the hosted error.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({ id: 999, private: false, full_name: 'upstream/private-repo' })
+          )
+      )
+    );
+    await renderHook({
+      workspaceId: 'workspace-1',
+      sessionId: 'session-mismatched',
+      repoFullName: 'upstream/private-repo',
+      prNumber: 44,
+    });
+    await waitForResult((result) => result.state === 'error');
+
+    expect(currentResult?.error?.message).toBe('GitHub App installation not found');
+    expect(currentResult?.canWrite).toBe(false);
+    expect(identityMocks.repair).not.toHaveBeenCalled();
+  });
+
+  it('triggers public read-only fallback when refreshCheckRuns hits an unlinked repo error', async () => {
+    identityMocks.versions = { repositoryId: 777, repoFullName: 'upstream/check-repo' };
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    const unlinkedError = Object.assign(new Error('Repository is not authorized'), {
+      code: 'repo_not_authorized',
+    });
+    githubTokenMockModule.withGitHubOperationTokenRetry.mockRejectedValueOnce(unlinkedError);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ id: 777, private: false, full_name: 'upstream/check-repo' }))
+      )
+    );
+
+    await renderHook({
+      workspaceId: 'workspace-1',
+      sessionId: 'session-checks',
+      repoFullName: 'upstream/check-repo',
+      prNumber: 77,
+    });
+    await waitForResult((result) => result.state === 'ready' && !result.isRevalidating);
+    expect(currentResult?.canWrite).toBe(true);
+
+    await act(async () => {
+      await expect(currentResult!.refreshCheckRuns()).rejects.toThrow(
+        'Repository is not authorized'
+      );
+    });
+    await waitForResult((result) => result.state === 'ready' && result.canWrite === false);
+
+    expect(currentResult?.error).toBeNull();
+    expect(githubMocks.githubFetchPullRequestDetails.mock.calls.at(-1)?.[0]).toBe('');
+  });
+
+  it('deduplicates and caches public repository probes across mounted hooks and avoids flashing an error while probing', async () => {
+    identityMocks.versions = { identityPending: true };
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    const probeDeferred = createDeferred<Response>();
+    const fetchMock = vi.fn(() => probeDeferred.promise);
+    vi.stubGlobal('fetch', fetchMock);
+    githubMocks.githubFetchPullRequestCommits.mockResolvedValue([
+      {
+        sha: 'head-1',
+        message: 'feat',
+        authorLogin: 'alice',
+        authoredAt: '2026-11-01T00:00:00Z',
+        htmlUrl: null,
+        parentSha: 'base-1',
+      },
+    ]);
+    githubMocks.githubCompareCommits.mockResolvedValue({ mergeBaseSha: 'base-1', files: [] });
+
+    let detailsResult: UseGitHubPrDetailsResult | null = null;
+    let diffResult: ReturnType<typeof useGitHubPrDiff> | null = null;
+    const selection = { type: 'all' as const };
+    function DualProbe({ prNumber }: { prNumber: number }) {
+      const details = useGitHubPrDetails({
+        workspaceId: 'workspace-dedupe',
+        sessionId: 'session-dedupe',
+        repoFullName: 'org/shared-public',
+        prNumber,
+      });
+      const diff = useGitHubPrDiff({
+        workspaceId: 'workspace-dedupe',
+        sessionId: 'session-dedupe',
+        repoFullName: 'org/shared-public',
+        prNumber,
+        baseRef: 'main',
+        baseSha: 'base-1',
+        headSha: 'head-1',
+        selection,
+      });
+      useEffect(() => {
+        detailsResult = details;
+        diffResult = diff;
+      }, [details, diff]);
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          TestCloudPlatformProvider,
+          null,
+          createElement(
+            TestOrdinaryWorkspaceProvider,
+            { workspaceId: 'workspace-dedupe' },
+            createElement(DualProbe, { prNumber: 10 })
+          )
+        )
+      );
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(detailsResult?.error).toBeNull();
+    expect(detailsResult?.state).not.toBe('error');
+
+    await act(async () => {
+      probeDeferred.resolve(
+        new Response(JSON.stringify({ id: 888, private: false, full_name: 'org/shared-public' }))
+      );
+    });
+    for (
+      let i = 0;
+      i < 20 && (detailsResult?.state !== 'ready' || diffResult?.state !== 'ready');
+      i++
+    ) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(detailsResult?.state).toBe('ready');
+    expect(diffResult?.state).toBe('ready');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Navigating to another PR in the same public repository reuses the short probe cache.
+    await act(async () => {
+      root?.render(
+        createElement(
+          TestCloudPlatformProvider,
+          null,
+          createElement(
+            TestOrdinaryWorkspaceProvider,
+            { workspaceId: 'workspace-dedupe' },
+            createElement(DualProbe, { prNumber: 11 })
+          )
+        )
+      );
+    });
+    for (let i = 0; i < 20 && detailsResult?.data?.pullRequest.number !== 11; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(detailsResult?.data?.pullRequest.number).toBe(11);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('surfaces a GitHub rate-limit error when the anonymous public probe is rate-limited', async () => {
+    identityMocks.versions = { identityPending: true };
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ message: 'API rate limit exceeded' }), {
+            status: 403,
+            headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1800000000' },
+          })
+      )
+    );
+
+    await renderHook({
+      workspaceId: 'workspace-rate',
+      sessionId: 'session-rate',
+      repoFullName: 'org/rate-limited',
+      prNumber: 9,
+    });
+    await waitForResult((result) => result.state === 'error');
+
+    expect(currentResult?.error?.name).toBe('GitHubRateLimitError');
+    expect(currentResult?.error?.message).toContain('rate limit');
+    expect(currentResult?.checksPermissionError).toBe(false);
+  });
+
+  it('loads public PRs read-only and reports unavailable private PRs when hosted githubIntegration is absent', async () => {
+    const { createLocalPlatformProvider, createStaticStore } = await import('@lody/platform');
+    const { PlatformContext } = await import('@lody/platform/react');
+    const localPlatform = createLocalPlatformProvider({
+      session: createStaticStore({ status: 'unauthenticated' }),
+      workspaces: createStaticStore({ status: 'ready', workspaces: [], activeWorkspaceId: null }),
+    });
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url.endsWith('/org/local-public')
+          ? new Response(JSON.stringify({ id: 901, private: false, full_name: 'org/local-public' }))
+          : new Response(null, { status: 404 })
+      )
+    );
+
+    let latest: UseGitHubPrDetailsResult | null = null;
+    function LocalProbe({ repoFullName }: { repoFullName: string }) {
+      const value = useGitHubPrDetails({
+        workspaceId: 'local-ws',
+        sessionId: 'local-session',
+        repoFullName,
+        prNumber: 5,
+      });
+      useEffect(() => {
+        latest = value;
+      }, [value]);
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          PlatformContext.Provider,
+          { value: localPlatform },
+          createElement(LocalProbe, { repoFullName: 'org/local-public' })
+        )
+      );
+    });
+    for (let i = 0; i < 20 && latest?.state !== 'ready'; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(latest?.state).toBe('ready');
+    expect(latest?.canWrite).toBe(false);
+    expect(githubMocks.githubFetchPullRequestDetails.mock.calls.at(-1)?.[0]).toBe('');
+
+    await act(async () => {
+      root?.render(
+        createElement(
+          PlatformContext.Provider,
+          { value: localPlatform },
+          createElement(LocalProbe, { repoFullName: 'org/local-private' })
+        )
+      );
+    });
+    for (let i = 0; i < 20 && latest?.state !== 'error'; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(latest?.state).toBe('error');
+    expect(latest?.error?.message).toContain('without GitHub integration');
   });
 });

@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   GitHubFileTooLargeError,
+  GitHubPermissionError,
+  GitHubRateLimitError,
   githubCreatePRReviewComment,
   githubFetchBranches,
   githubFetchBranchesFirstPage,
@@ -236,6 +238,77 @@ describe('githubFetchCheckRuns', () => {
 
     expect(summary.runs.map((item) => item.id)).toEqual([12]);
     expect(summary.conclusion).toBe('success');
+  });
+
+  it('throws GitHubRateLimitError instead of GitHubPermissionError on rate-limited 403 and 429', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ message: 'API rate limit exceeded for 1.2.3.4' }), {
+            status: 403,
+            headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1800000000' },
+          })
+      )
+    );
+
+    const err = await githubFetchCheckRuns('', 'owner/repo', 'head-sha').catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(GitHubRateLimitError);
+    expect(err).not.toBeInstanceOf(GitHubPermissionError);
+    expect((err as GitHubRateLimitError).resetAt).toBe(1800000000 * 1000);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ message: 'Too Many Requests' }), {
+            status: 429,
+            headers: { 'retry-after': '60' },
+          })
+      )
+    );
+
+    await expect(githubFetchCheckRuns('token', 'owner/repo', 'head-sha')).rejects.toBeInstanceOf(
+      GitHubRateLimitError
+    );
+  });
+
+  it('throws GitHubPermissionError only for authenticated non-rate-limit 403 check-runs failures', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ message: 'Resource not accessible by integration' }), {
+            status: 403,
+          })
+      )
+    );
+
+    await expect(githubFetchCheckRuns('token', 'owner/repo', 'head-sha')).rejects.toBeInstanceOf(
+      GitHubPermissionError
+    );
+    await expect(githubFetchCheckRuns('', 'owner/repo', 'head-sha')).rejects.not.toBeInstanceOf(
+      GitHubPermissionError
+    );
+  });
+
+  it('throws GitHubRateLimitError on rate-limited PR details and review comment reads', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ message: 'You have exceeded a secondary rate limit' }), {
+            status: 403,
+          })
+      )
+    );
+
+    await expect(githubFetchPullRequestDetails('', 'owner/repo', 12)).rejects.toBeInstanceOf(
+      GitHubRateLimitError
+    );
+    await expect(githubFetchPRReviewComments('', 'owner/repo', 12)).rejects.toBeInstanceOf(
+      GitHubRateLimitError
+    );
   });
 });
 

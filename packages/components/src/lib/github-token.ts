@@ -6,7 +6,12 @@
  * backend.
  */
 
-import { GitHubAuthError, GitHubMergeError, GitHubPermissionError } from '@lody/shared';
+import {
+  GitHubAuthError,
+  GitHubMergeError,
+  GitHubPermissionError,
+  GitHubRateLimitError,
+} from '@lody/shared';
 import { requireGitHubTokenPort } from './github-token-port';
 
 type GitHubOperation = 'read' | 'write';
@@ -136,6 +141,7 @@ export function subscribeGitHubWorkspaceInvalidation(
 }
 
 function isGitHubPermissionFailure(error: unknown): boolean {
+  if (error instanceof GitHubRateLimitError) return false;
   if (error instanceof GitHubPermissionError && error.status === 403) return true;
   if (error instanceof GitHubMergeError && error.status === 403) return true;
   return error instanceof Error && /\b403\b/.test(error.message);
